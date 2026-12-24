@@ -186,7 +186,7 @@ blueprint:
             Message of the notification. At the end of the message <code>Area(s): 
             areaname_list</code> will always be appended!
           default: >
-            <b><span styee="font-size: 2.5em;">FIRE?!</span></b>
+            <b><span style="font-size: 2.5em;">FIRE?!</span></b>
 
 
             Smoke detected! Check immeditately and decide! Do not linger!
@@ -689,12 +689,17 @@ actions:
                                 #sticky: true
                                 # cannot swipe away
                                 #persistent: true
+                                # Deliver immediately, there are only a few seconds to answer
+                                ttl: 0
+                                priority: high
                                 tag: "smoke-detector-alarm"
                                 actions:
                                   - action: "{{ action_fire_confirmation }}"
                                     title: "{{ input_firstalarm__notify_button_fire }}"
                                   - action: "{{ action_fire_nofire }}"
                                     title: "{{ input_firstalarm__notify_button_nofire }}"
+                            # A failed notification must not stop the alarm
+                            continue_on_error: true
                     ### END Repeat
                     - alias: "Wait for a response to firstalarm notification or timeout"
                       wait_for_trigger:
@@ -709,7 +714,8 @@ actions:
                       timeout:
                         seconds: "{{ input_firstalarm__waittimeout_seconds }}"
                     - alias: "Respose NO FIRE: mute all buzzers and terminate automation"
-                      if: "{{ wait.trigger.event.data.action == action_fire_nofire }}"
+                      # wait.trigger is none if nobody answered in time
+                      if: "{{ wait.trigger != none and wait.trigger.event.data.action == action_fire_nofire }}"
                       then:
                         # We cannot just mute the one buzzer due to blueprint validation on 
                         # save. Also, there might be more than one buzzer sounding.
@@ -924,6 +930,8 @@ actions:
               option: alarm
             target:
               entity_id: "{{ buzzers_set_manual_alarm }}"
+            # Still send the notifications if this fails
+            continue_on_error: true
 
           - alias: "First execute allalarm_action"
             choose: []
@@ -934,7 +942,7 @@ actions:
               action_realfire_donothing: "{{ 'REALFIRE_DONOTHING_' ~ context.id }}"
               action_realfire_mute: "{{ 'REALFIRE_MUTE_' ~ context.id }}"
               realfire__areas_smoke_detected: >-
-                {% if sensors_smoke_detected | length() > 1 %}
+                {% if sensors_smoke_detected | length() > 0 %}
                   {{ sensors_smoke_detected | map('area_name') | list | join(', ') }}
                 {% else %}
                   Smoke-Alarm-Test no area
@@ -973,6 +981,7 @@ actions:
                           title: "{{ input_allalarm__notify_button_deletenotification }}"
                         - action: "{{ action_realfire_mute }}"
                           title: "{{ input_allalarm__notify_button_mutealarm }}"
+                  continue_on_error: true
           # TODO Make it user configurable
           - alias: "Repeat: Notify all devices for real smoke alarm TTS"
             repeat: 
@@ -993,20 +1002,35 @@ actions:
                       media_stream: alarm_stream_max
                       tts_text: "{{ input_allalarm__ttsnotification_message }}"
                       tag: "smoke-detector-alarm"
+                  continue_on_error: true
           ### END Repeat: notify all devices for real smoke alarm
 
         # TODO Reapeat collect all areas of manually started detectors
 
-          - alias: "Wait for a response action_realfire_donothing or action_realfire_mute"
-            wait_for_trigger:
-              - platform: event
-                event_type: mobile_app_notification_action
-                event_data:
-                  action: "{{ action_realfire_donothing }}"
-              - platform: event
-                event_type: mobile_app_notification_action
-                event_data:
-                  action: "{{ action_realfire_mute }}"
+          # Do not wait forever: mode is single, so a new alarm would be ignored
+          # as long as this run is active. While a detector still reports smoke
+          # the loop goes on and the mute button keeps working.
+          - alias: "Repeat: Wait until answered or no detector reports smoke anymore"
+            repeat:
+              sequence:
+                - alias: "Wait for a response action_realfire_donothing or action_realfire_mute"
+                  wait_for_trigger:
+                    - platform: event
+                      event_type: mobile_app_notification_action
+                      event_data:
+                        action: "{{ action_realfire_donothing }}"
+                    - platform: event
+                      event_type: mobile_app_notification_action
+                      event_data:
+                        action: "{{ action_realfire_mute }}"
+                  # TODO make it configurable
+                  timeout:
+                    minutes: 10
+                  continue_on_timeout: true
+              until:
+                - condition: template
+                  value_template: >-
+                    {{ wait.completed or (expand(smoke_sensors) | selectattr('state', 'equalto', 'on') | list | count == 0) }}
 
           - alias: "If: wait.trigger -> Delete real fire notification"
             if:
@@ -1025,10 +1049,11 @@ actions:
                           priority: high
                           importance: max
                           tag: "smoke-detector-alarm"
+                      continue_on_error: true
 
           - alias: "If: action_realfire_mute -> Mute"
             if:
-              - "{{ wait.trigger.event.data.action == action_realfire_mute }}"
+              - "{{ wait.trigger != none and wait.trigger.event.data.action == action_realfire_mute }}"
             then:
               - variables:
                   action_mute_triggered_timestamp: >-
